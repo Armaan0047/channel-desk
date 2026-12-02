@@ -1,0 +1,46 @@
+# Credentials, tokens, and secrets
+Credentials/
+credentials/
+*client_secret*.json
+*Client_secrets*.json
+*service_account*.json
+*oauth*.json
+*token*.json
+.env*
+!.env.example
+
+# Private prompts, runtime state, logs, and databases
+private/
+skills/*.local.json
+skills/*.private.json
+*.private.*
+prompts.private.*
+*.log
+logs/
+*cookies*
+*.db*
+*.sqlite*
+
+# Browser state and verification artifacts
+browser_evidence/
+playwright-report/
+test-results/
+*user_data*
+
+# Generated media assets and temporary render workspaces
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+output_*.mp4
+renders/
+generation/
+
+# Dependencies, build output, and caches
+.venv/
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

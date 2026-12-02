@@ -1,0 +1,8 @@
+{
+  "type": "cli",
+  "executable": "python",
+  "arguments": [
+    "wrappers/roblox_wrapper.py"
+  ],
+  "max_parallel": 1
+}

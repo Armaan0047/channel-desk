@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+sqlalchemy
+alembic
+google-api-python-client
+google-auth-oauthlib
+google-genai
+keyring
+apscheduler<4
+python-dotenv
+pytest
+httpx
+python-multipart
+tzdata
+
+

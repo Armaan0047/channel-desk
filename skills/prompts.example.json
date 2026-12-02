@@ -1,0 +1,13 @@
+{
+  "_comment": "Generic example prompt configuration. Copy custom studio rules to private/prompts/roblox.json or private/prompts/toon.json (gitignored).",
+  "author_prompt_template": "Create a short-form video inside `{proj_dir}` following `{skill_md}`.\nDo NOT modify any files inside `{skill_root}`.\n\nConcept: {concept}\nScript notes: {script}\nScene hints: {scenes}\n\nReply DONE when files are saved.",
+  "fix_prompt_template": "Resolve the following validation issues inside `{proj_dir}`:\n- {issues_list}\nSave your edits and reply DONE.",
+  "default_duration_target": "45-60",
+  "diagnostic_draft": {
+    "bgm_vol": 0.2,
+    "voice": {
+      "voice": "default",
+      "speed": 1.0
+    }
+  }
+}
