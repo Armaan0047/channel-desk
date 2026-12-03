@@ -6,6 +6,14 @@ It unifies real YouTube analytics, competitor research, AI strategy generation, 
 
 ---
 
+## Demo Video (20.5s · 1080p)
+
+[![Watch Channel Desk Launch Video](docs/media/channel-desk-demo.jpg)](docs/media/channel-desk-demo.mp4)
+
+> Click the preview above to play **[docs/media/channel-desk-demo.mp4](docs/media/channel-desk-demo.mp4)** (`1920×1080`, `20.5s`, anonymized multi-channel demo workspace).
+
+---
+
 ## Screenshots
 
 ### Overview — 3-Channel Portfolio & Live Status

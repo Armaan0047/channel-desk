@@ -29,6 +29,7 @@ test-results/
 
 # Generated media assets and temporary render workspaces
 *.mp4
+!docs/media/channel-desk-demo.mp4
 *.mov
 *.mkv
 *.wav
@@ -38,6 +39,7 @@ renders/
 generation/
 brag-output/
 brag-output-*/
+brag-output*/
 .hyperframes/
 
 # Dependencies, build output, and caches
