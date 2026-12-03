@@ -155,6 +155,7 @@ def run_agentic_pipeline(proj_dir: Path, req: dict, out_dir: Path) -> None:
             **skill_docs,
             "film_js": proj_dir / "src" / "film.js",
             "script_json": proj_dir / "script.json",
+            "director_plan_json": proj_dir / "director_plan.json",
             "concept": req.get("concept"),
             "script": req.get("script"),
             "scenes": req.get("scenes"),
@@ -192,8 +193,12 @@ def run_agentic_pipeline(proj_dir: Path, req: dict, out_dir: Path) -> None:
             cfg["fix_prompt_template"],
             {
                 "proj_dir": proj_dir,
+                "skill_root": SKILL_ROOT,
+                "skill_md": SKILL_ROOT / "SKILL.md",
+                **skill_docs,
                 "film_js": proj_dir / "src" / "film.js",
                 "script_json": proj_dir / "script.json",
+                "director_plan_json": proj_dir / "director_plan.json",
                 "issues_list": "\n- ".join(issues),
             },
         )

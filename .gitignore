@@ -36,6 +36,9 @@ test-results/
 output_*.mp4
 renders/
 generation/
+brag-output/
+brag-output-*/
+.hyperframes/
 
 # Dependencies, build output, and caches
 .venv/

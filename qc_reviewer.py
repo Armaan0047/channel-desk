@@ -90,6 +90,7 @@ def _discover_artifacts(video_row: dict, job_row: dict | None) -> tuple[Path, li
             rel_list = [
                 "script.json",
                 "shots.json",
+                "director_plan.json",
                 "src/film.js",
                 "data/timeline.json",
                 "data/narration.sentences.json",
