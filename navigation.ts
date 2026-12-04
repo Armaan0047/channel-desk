@@ -1,5 +1,5 @@
 export const groups = {
-  Workspace: ["Overview", "Channels", "Autopilot", "Videos", "Settings"],
+  Workspace: ["Overview", "Channels", "Autopilot", "Live Status", "Videos", "Settings"],
 };
 
 export const pages = Object.values(groups).flat();

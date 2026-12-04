@@ -8,6 +8,7 @@ import {
   Menu,
   Moon,
   Network,
+  Radio,
   Search,
   Settings,
   Sun,
@@ -18,6 +19,7 @@ import { Field, Row } from "./ui/types";
 import { OverviewPage } from "./ui/OverviewPage";
 import { ChannelsWorkspace } from "./ui/ChannelsWorkspace";
 import { AutopilotPage } from "./ui/AutopilotPage";
+import { LiveStatusPage } from "./ui/LiveStatusPage";
 import { VideosPage } from "./ui/VideosPage";
 import { SettingsPage } from "./ui/SettingsPage";
 import "./style.css";
@@ -26,6 +28,7 @@ const icons = [
   LayoutDashboard,
   Network,
   Workflow,
+  Radio,
   FileVideo,
   Settings,
 ];
@@ -485,6 +488,18 @@ function App() {
     Autopilot: (
       <>
         {btn("Run cycle now", () => post("autopilot_run_now", {}))}
+        {btn("Live status", () => go("Live Status"))}
+        {btn(
+          data.paused ? "Resume queue" : "Emergency stop",
+          () => post("pause", { paused: !data.paused }),
+          true,
+        )}
+      </>
+    ),
+    "Live Status": (
+      <>
+        {btn("Refresh now", refresh)}
+        {btn("Run cycle now", () => post("autopilot_run_now", {}))}
         {btn(
           data.paused ? "Resume queue" : "Emergency stop",
           () => post("pause", { paused: !data.paused }),
@@ -621,6 +636,7 @@ function App() {
           {page === "Overview" && <OverviewPage {...pageProps} />}
           {page === "Channels" && <ChannelsWorkspace {...pageProps} />}
           {page === "Autopilot" && <AutopilotPage {...pageProps} />}
+          {page === "Live Status" && <LiveStatusPage {...pageProps} />}
           {page === "Videos" && <VideosPage {...pageProps} />}
           {page === "Settings" && <SettingsPage {...pageProps} />}
         </main>

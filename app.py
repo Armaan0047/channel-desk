@@ -1,10 +1,11 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -182,8 +183,34 @@ async def lifespan(app):
                 )
 
     scheduler.add_job(automate, "interval", minutes=5, max_instances=1)
+
+    def _on_worker_job_done(finished_job: dict) -> None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+
+        def _advance_after_job():
+            try:
+                ordered = sorted(
+                    rows("SELECT * FROM channels WHERE enabled=1 AND connected=1 ORDER BY id"),
+                    key=lambda item: 0 if item["id"] == finished_job.get("channel") else item["id"],
+                )
+                for citem in ordered:
+                    try:
+                        automation.advance(
+                            citem,
+                            lambda name, d, ch_id=citem["id"]: action(ch_id, Action(action=name, fields=d)),
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_advance_after_job, daemon=True).start()
+
+    worker.set_post_job_hook(_on_worker_job_done)
     scheduler.start()
     yield
+    worker.set_post_job_hook(None)
     scheduler.shutdown()
 
 
@@ -240,6 +267,345 @@ def required(data, key):
     if not value:
         raise HTTPException(422, "Enter " + key + ".")
     return value
+
+
+def _build_live_monitor() -> dict:
+    all_channels = rows("SELECT * FROM channels ORDER BY id")
+    ch_names = {c["id"]: c["name"] for c in all_channels}
+    all_jobs = rows(
+        "SELECT id,channel,kind,skill,video,idea,state,progress,processing,error,remote,payload,created,updated "
+        "FROM jobs ORDER BY id DESC LIMIT 120"
+    )
+
+    def _job_summary(j: dict) -> dict:
+        p = {}
+        try:
+            p = json.loads(j.get("payload") or "{}")
+        except Exception:
+            pass
+        return {
+            "id": j["id"],
+            "channel_id": j["channel"],
+            "channel_name": ch_names.get(j["channel"], f"Channel {j['channel']}"),
+            "kind": j["kind"],
+            "skill": j.get("skill") or "",
+            "state": j["state"],
+            "progress": int(j.get("progress") or 0),
+            "stage_text": str(j.get("processing") or "").strip(),
+            "title": str(p.get("concept") or p.get("title") or j.get("remote") or f"{j['kind']} #{j['id']}"),
+            "publish_at": p.get("publishAt") or "",
+            "remote": str(j.get("remote") or ""),
+            "error": str(j.get("error") or ""),
+            "created": j.get("created") or "",
+            "updated": j.get("updated") or "",
+        }
+
+    job_items = [_job_summary(j) for j in all_jobs]
+    running_now = next((j for j in job_items if j["state"] == "Running"), None)
+    queued_jobs = [j for j in job_items if j["state"] == "Queued"][:10]
+
+    channels_live = []
+    for c in all_channels:
+        tz = automation._channel_tz(c)
+        local_now = datetime.now(tz)
+        today_iso = local_now.date().isoformat()
+        cycles_today = rows(
+            "SELECT cy.state, cy.day, cy.idea, i.title AS idea_title "
+            "FROM cycles cy LEFT JOIN ideas i ON i.id=cy.idea "
+            "WHERE cy.channel=:c AND cy.day LIKE :dp ORDER BY cy.day DESC",
+            c=c["id"],
+            dp=f"{today_iso}%",
+        )
+        done_today = sum(1 for cy in cycles_today if cy["state"] in ("Scheduled", "Done"))
+        latest_cycle = cycles_today[0] if cycles_today else None
+        ch_jobs = [j for j in job_items if j["channel_id"] == c["id"]]
+        ch_active_job = next((j for j in ch_jobs if j["state"] == "Running"), None) or next(
+            (j for j in ch_jobs if j["state"] == "Queued"), None
+        )
+        today_uploads = []
+        for uj in ch_jobs:
+            if uj["kind"] != "Upload" or uj["state"] == "Cancelled":
+                continue
+            pub_iso = uj["publish_at"]
+            pub_label = ""
+            is_for_today = False
+            if pub_iso:
+                try:
+                    dt = datetime.fromisoformat(pub_iso).astimezone(tz)
+                    pub_label = dt.strftime("%H:%M %Z")
+                    is_for_today = dt.date() == local_now.date()
+                except ValueError:
+                    pass
+            elif uj["created"]:
+                try:
+                    dt = datetime.fromisoformat(uj["created"]).replace(tzinfo=timezone.utc).astimezone(tz)
+                    pub_label = dt.strftime("%H:%M %Z")
+                    is_for_today = dt.date() == local_now.date()
+                except ValueError:
+                    pass
+            if is_for_today:
+                today_uploads.append(
+                    {
+                        "id": uj["id"],
+                        "title": uj["title"],
+                        "state": uj["state"],
+                        "publish_at": pub_iso,
+                        "publish_at_label": pub_label,
+                        "remote": uj.get("remote") or "",
+                    }
+                )
+        latest_upload = next(
+            (j for j in ch_jobs if j["kind"] == "Upload" and j["state"] != "Cancelled"),
+            None,
+        )
+        cycle_st = latest_cycle["state"] if latest_cycle else "Idle"
+        cur_st = c.get("current_stage") or "Idle"
+        latest_up_done = bool(
+            latest_upload
+            and latest_upload["state"] == "Done"
+            and not ch_active_job
+            and (cycle_st in ("Scheduled", "Done") or cur_st in ("Scheduled", "Done", "Daily Cap Reached"))
+        )
+        stage_display = cur_st
+        if stage_display == "Scheduled" and latest_up_done:
+            stage_display = "Done"
+        elif stage_display in ("Ready", "Planning") and cycle_st in ("QC_Failed", "Gen_Failed") and not ch_active_job:
+            stage_display = "Attention Needed"
+        latest_vids = rows(
+            "SELECT id,title,qc_status,creative_status,creative_score,created FROM videos WHERE channel=:c ORDER BY id DESC LIMIT 1",
+            c=c["id"],
+        )
+        lv = latest_vids[0] if latest_vids else None
+        channels_live.append(
+            {
+                "id": c["id"],
+                "name": c["name"],
+                "skill": c["skill"],
+                "connected": bool(c["connected"]),
+                "enabled": bool(c["enabled"]),
+                "autopilot_active": bool(c.get("autopilot_active") or c["enabled"]),
+                "mode": c["mode"],
+                "public": bool(c["public"]),
+                "timezone": c.get("timezone") or "Asia/Kolkata",
+                "daily_limit": max(1, int(c.get("daily_limit") or 1)),
+                "done_today": done_today,
+                "current_stage": stage_display,
+                "human_status": c.get("human_status") or "",
+                "next_task": c.get("next_task") or "",
+                "last_decision": c.get("last_decision") or "",
+                "cycle_state": "Done" if (latest_cycle and latest_cycle["state"] == "Scheduled" and latest_up_done) else (latest_cycle["state"] if latest_cycle else "Idle"),
+                "latest_upload_done": latest_up_done,
+                "cycle_idea_title": (latest_cycle.get("idea_title") or "") if latest_cycle else "",
+                "active_job": ch_active_job,
+                "today_uploads": today_uploads,
+                "latest_video": {
+                    "id": lv["id"],
+                    "title": lv["title"],
+                    "qc_status": lv["qc_status"],
+                    "creative_status": lv.get("creative_status"),
+                    "creative_score": lv.get("creative_score"),
+                }
+                if lv
+                else None,
+                "schedule_plan": automation.describe_channel_schedule(c, local_now),
+            }
+        )
+
+    noisy_phrases = (
+        " requested",
+        "Publication sync unavailable",
+        "Global workspace settings updated",
+        "AI provider configuration updated",
+    )
+    clean_events = []
+    seen_keys = set()
+
+    for j in job_items[:30]:
+        if j["state"] == "Cancelled":
+            continue
+        if j["kind"] == "Generation":
+            if j["state"] == "Running":
+                title_msg = f"Generating video: {j['title']} ({j['progress']}%)"
+                detail = j["stage_text"] or "Rendering video & voiceover"
+                tone = "active"
+            elif j["state"] == "Done":
+                title_msg = f"Video ready: {j['title']}"
+                detail = "Rendered and inspected for quality"
+                tone = "done"
+            elif j["state"] == "Review":
+                title_msg = f"Video generation paused: {j['title']}"
+                detail = j["error"][:140] or "Needs review"
+                tone = "warn"
+            else:
+                title_msg = f"Queued for generation: {j['title']}"
+                detail = f"Skill: {j['skill']}"
+                tone = "schedule"
+        else:
+            pub_note = ""
+            if j["publish_at"]:
+                try:
+                    dt = datetime.fromisoformat(j["publish_at"])
+                    pub_note = f" for {dt.strftime('%d %b %H:%M')}"
+                except ValueError:
+                    pass
+            if j["state"] == "Done":
+                title_msg = f"Uploaded & scheduled{pub_note}: {j['title']}"
+                detail = "Safe private upload completed"
+                tone = "done"
+            elif j["state"] == "Running":
+                title_msg = f"Uploading video{pub_note}: {j['title']}"
+                detail = "Sending video to YouTube Studio"
+                tone = "active"
+            elif j["state"] == "Review":
+                title_msg = f"Upload paused: {j['title']}"
+                detail = j["error"][:140] or "Needs attention"
+                tone = "warn"
+            else:
+                title_msg = f"Scheduled upload queued{pub_note}: {j['title']}"
+                detail = "Waiting for upload worker"
+                tone = "schedule"
+        ts = j["updated"] or j["created"]
+        key = (j["channel_id"], title_msg)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            clean_events.append(
+                {
+                    "id": f"job-{j['id']}",
+                    "channel_id": j["channel_id"],
+                    "channel_name": j["channel_name"],
+                    "title": title_msg,
+                    "detail": detail,
+                    "tone": tone,
+                    "created": ts,
+                }
+            )
+
+    raw_act = rows("SELECT * FROM activity ORDER BY id DESC LIMIT 80")
+    for a in raw_act:
+        msg = str(a.get("message") or "").strip()
+        if not msg or any(n in msg for n in noisy_phrases):
+            continue
+        if msg in ("Generation completed", "Upload completed"):
+            continue
+        cid_a = a.get("channel")
+        cname = ch_names.get(cid_a, "All Channels") if cid_a else "Workspace"
+        lower = msg.lower()
+        tone = (
+            "warn"
+            if any(w in lower for w in ("fail", "held", "error", "paused", "review", "halted"))
+            else ("schedule" if "catch-up" in lower or "scheduled" in lower else "done")
+        )
+        key = (cid_a, msg)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            clean_events.append(
+                {
+                    "id": f"act-{a['id']}",
+                    "channel_id": cid_a,
+                    "channel_name": cname,
+                    "title": msg,
+                    "detail": "",
+                    "tone": tone,
+                    "created": a.get("created") or "",
+                }
+            )
+
+    clean_events.sort(key=lambda x: str(x.get("created") or ""), reverse=True)
+
+    ch_map = {c["id"]: c for c in all_channels}
+    vid_scores = {v["id"]: v.get("creative_score") for v in rows("SELECT id, creative_score FROM videos")}
+    upload_rows = rows(
+        "SELECT id,channel,video,state,remote,error,payload,created FROM jobs "
+        "WHERE kind='Upload' AND state!='Cancelled' ORDER BY id DESC LIMIT 40"
+    )
+    scheduled_videos = []
+    for uj in upload_rows:
+        p = {}
+        try:
+            p = json.loads(uj.get("payload") or "{}")
+        except Exception:
+            pass
+        c_obj = ch_map.get(uj["channel"])
+        if not c_obj:
+            continue
+        tz = automation._channel_tz(c_obj)
+        now_local = datetime.now(tz)
+        normal_wins = automation._parse_windows_and_days(c_obj)[2]
+        pub_iso = str(p.get("publishAt") or "").strip()
+        date_label = "—"
+        time_label = "Immediate / Unscheduled"
+        countdown_label = ""
+        is_upcoming = False
+        is_catchup = False
+        sort_key_ts = str(uj.get("created") or "")
+        if pub_iso:
+            try:
+                dt_local = datetime.fromisoformat(pub_iso).astimezone(tz)
+                is_upcoming = dt_local > now_local
+                if dt_local.date() == now_local.date():
+                    date_label = f"Today ({dt_local.strftime('%d %b')})"
+                elif dt_local.date() == now_local.date() + timedelta(days=1):
+                    date_label = f"Tomorrow ({dt_local.strftime('%d %b')})"
+                else:
+                    date_label = dt_local.strftime("%a, %d %b")
+                time_label = dt_local.strftime("%H:%M %Z")
+                if is_upcoming:
+                    mins = max(1, int((dt_local - now_local).total_seconds() // 60))
+                    countdown_label = f"In {mins // 60}h {mins % 60}m" if mins >= 60 else f"In {mins}m"
+                else:
+                    countdown_label = "Publish time passed"
+                is_catchup = dt_local.strftime("%H:%M") not in normal_wins
+                sort_key_ts = dt_local.isoformat()
+            except ValueError:
+                pass
+        st = uj["state"]
+        if st == "Done" and uj.get("remote"):
+            status_label = "Scheduled on YouTube" if is_upcoming else "Published on YouTube"
+        elif st == "Running":
+            status_label = "Uploading now"
+        elif st == "Queued":
+            status_label = "Queued to upload"
+        elif st == "Review":
+            status_label = "Upload paused (Review)"
+        else:
+            status_label = st
+        scheduled_videos.append(
+            {
+                "id": uj["id"],
+                "channel_id": uj["channel"],
+                "channel_name": c_obj["name"],
+                "video_id": uj.get("video"),
+                "title": str(p.get("title") or f"Upload #{uj['id']}"),
+                "creative_score": vid_scores.get(uj.get("video")),
+                "publish_at_iso": pub_iso,
+                "schedule_date_label": date_label,
+                "schedule_time_label": time_label,
+                "countdown_label": countdown_label,
+                "normal_window": ", ".join(normal_wins),
+                "is_upcoming": is_upcoming,
+                "is_catchup": is_catchup,
+                "status_label": status_label,
+                "state": st,
+                "youtube_id": uj.get("remote") or "",
+                "error": str(uj.get("error") or ""),
+                "_sort": sort_key_ts,
+            }
+        )
+    scheduled_videos.sort(
+        key=lambda x: (0 if x["is_upcoming"] else 1, x["_sort"] if x["is_upcoming"] else ""),
+    )
+    upcoming = [s for s in scheduled_videos if s["is_upcoming"]]
+    past = sorted([s for s in scheduled_videos if not s["is_upcoming"]], key=lambda x: x["_sort"], reverse=True)
+    scheduled_videos = [{k: v for k, v in row.items() if k != "_sort"} for row in (upcoming + past)[:25]]
+
+    return {
+        "running_now": running_now,
+        "queued_jobs": queued_jobs,
+        "queued_count": (1 if running_now else 0) + len([j for j in job_items if j["state"] == "Queued"]),
+        "channels": channels_live,
+        "scheduled_videos": scheduled_videos,
+        "clean_events": clean_events[:35],
+    }
 
 
 @app.get("/api/workspace/{cid}")
@@ -310,6 +676,7 @@ def workspace(cid: int, days: int = 28):
         "ai_config": ai_provider.get_ai_config(),
         "readiness": _automation_readiness(ch),
         "resources": worker.get_system_resources(),
+        "live_monitor": _build_live_monitor(),
         "settings": {
             "sync_interval_minutes": int(get_setting("sync_interval_minutes", "45") or 45),
             "quota_daily_limit": int(get_setting("quota_daily_limit", "8000") or 8000),
@@ -726,11 +1093,12 @@ def action(cid: int, request: Action):
             execute("UPDATE ideas SET stage=:s WHERE id=:i", s=d["stage"], i=idea["id"])
         elif action == "script":
             execute(
-                "INSERT INTO scripts(idea,body,scenes,hooks) VALUES (:i,:b,:s,:h)",
+                "INSERT INTO scripts(idea,body,scenes,hooks,generation_instructions) VALUES (:i,:b,:s,:h,:g)",
                 i=idea["id"],
                 b=required(d, "body"),
                 s=d.get("scenes", ""),
                 h=d.get("hooks", ""),
+                g=d.get("generation_instructions", ""),
             )
             execute("UPDATE ideas SET stage='SCRIPTED' WHERE id=:i", i=idea["id"])
         else:
@@ -757,6 +1125,8 @@ def action(cid: int, request: Action):
                         "concept": idea["title"],
                         "script": scripts[0]["body"],
                         "scenes": scripts[0]["scenes"],
+                        "hook": scripts[0].get("hooks") or "",
+                        "generation_instructions": scripts[0].get("generation_instructions") or "",
                         "duration_target": ch["duration"],
                         "aspect_ratio": "9:16",
                         "draft": bool(d.get("draft", False)),
@@ -776,7 +1146,16 @@ def action(cid: int, request: Action):
         vrow = rows("SELECT * FROM videos WHERE channel=:c AND id=:v", c=cid, v=vid)
         if not vrow:
             raise HTTPException(404, "Video not found.")
-        qc_reviewer.review_generated_video(vrow[0], ch, None, attempt=1)
+        res_qc = qc_reviewer.review_generated_video(vrow[0], ch, None, attempt=1)
+        min_score = int(ch.get("quality_min_score") or 80)
+        if res_qc.get("status") == "Passed" and (res_qc.get("score") is None or int(res_qc["score"]) >= min_score):
+            if vrow[0].get("idea"):
+                execute("UPDATE ideas SET stage='READY' WHERE id=:i", i=vrow[0]["idea"])
+                execute(
+                    "UPDATE cycles SET state='Generating' WHERE channel=:c AND idea=:i AND state IN ('Gen_Failed','QC_Failed')",
+                    c=cid,
+                    i=vrow[0]["idea"],
+                )
     elif action == "quality_settings":
         execute(
             "UPDATE channels SET max_correction_attempts=:mc, quality_min_score=:ms WHERE id=:c",
@@ -804,6 +1183,11 @@ def action(cid: int, request: Action):
                 hs=f"Autopilot active ({target_mode}) — preparing next cycle.",
                 c=cid,
             )
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                threading.Thread(
+                    target=lambda: automation.advance(channel(cid), lambda n, f: action_dispatch(cid, n, f), allow_recovery=True),
+                    daemon=True,
+                ).start()
         else:
             execute(
                 "UPDATE channels SET enabled=0, autopilot_active=0, current_stage='Paused', human_status='Autopilot paused by user.' WHERE id=:c",
@@ -830,6 +1214,17 @@ def action(cid: int, request: Action):
                     hs=f"Autopilot active ({target_mode}) — preparing next cycle.",
                     c=item["id"],
                 )
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                def _kick_all():
+                    for citem in rows("SELECT * FROM channels WHERE enabled=1 AND connected=1 ORDER BY id"):
+                        threading.Thread(
+                            target=lambda item=citem: automation.advance(
+                                item, lambda n, f, ch_id=item["id"]: action_dispatch(ch_id, n, f), allow_recovery=True
+                            ),
+                            daemon=True,
+                        ).start()
+
+                threading.Thread(target=_kick_all, daemon=True).start()
     elif action == "autopilot_run_now":
         if not ch["connected"]:
             raise HTTPException(409, "Connect the channel first.")
@@ -842,7 +1237,7 @@ def action(cid: int, request: Action):
         def _run_once():
             try:
                 automation.advance(
-                    fresh_ch, lambda name, fields: action_dispatch(cid, name, fields)
+                    fresh_ch, lambda name, fields: action_dispatch(cid, name, fields), allow_recovery=True
                 )
             except Exception as exc:
                 execute(
@@ -930,6 +1325,121 @@ def action(cid: int, request: Action):
             v=v[0]["id"],
             p=json.dumps(d),
         )
+    elif action == "publish_anyway":
+        v = rows("SELECT * FROM videos WHERE id=:v AND channel=:c", v=int(d["video"]), c=cid)
+        if not v or not ch["connected"]:
+            raise HTTPException(409, "Select a library video and connect its channel.")
+        video_row = v[0]
+        if not ch["public"]:
+            raise HTTPException(409, "Enable public/scheduled publishing in channel settings first.")
+        mp = Path(video_row["path"]).resolve().parent / "generation_meta.json"
+        is_diag_meta = False
+        if mp.is_file():
+            try:
+                is_diag_meta = json.loads(mp.read_text(encoding="utf-8")).get("director_mode") in (
+                    "diagnostic_draft", "fallback", "deterministic_fallback"
+                )
+            except Exception:
+                pass
+        if video_row.get("qc_status") == "TestOnly" or video_row.get("creative_status") == "TestOnly" or is_diag_meta:
+            raise HTTPException(409, "Diagnostic, fallback, or mock clips cannot be published.")
+        if not Path(video_row["path"]).is_file() or not video_row.get("audio") or float(video_row.get("duration") or 0) <= 0:
+            raise HTTPException(409, "Video file is missing, silent, or invalid and cannot be published.")
+        dup = rows(
+            """SELECT j.id FROM jobs j JOIN videos vd ON vd.id=j.video
+            WHERE j.channel=:c AND j.kind='Upload' AND (j.video=:vid OR vd.hash=:h)
+            AND (j.remote IS NOT NULL OR j.state!='Cancelled')""",
+            c=cid, vid=video_row["id"], h=video_row["hash"],
+        )
+        if dup:
+            raise HTTPException(409, "Duplicate upload prevented: this video is already queued or published.")
+        today = datetime.now(ZoneInfo(ch.get("timezone") or "Asia/Kolkata")).date()
+        count = sum(
+            datetime.fromisoformat(r["created"])
+            .replace(tzinfo=timezone.utc)
+            .astimezone(ZoneInfo(ch.get("timezone") or "Asia/Kolkata"))
+            .date()
+            == today
+            for r in rows("SELECT created FROM jobs WHERE channel=:c AND kind='Upload' AND state!='Cancelled'", c=cid)
+        )
+        if count >= ch["daily_limit"]:
+            raise HTTPException(409, "Daily upload limit reached.")
+
+        base_title = re.sub(r"\s*\(v\d+\)\s*$", "", video_row["title"], flags=re.IGNORECASE).strip()
+        meta: dict = {}
+        idea_row = None
+        script_row = None
+        if video_row.get("idea"):
+            found_idea = rows("SELECT * FROM ideas WHERE id=:i AND channel=:c", i=video_row["idea"], c=cid)
+            if found_idea:
+                idea_row = found_idea[0]
+                base_title = idea_row["title"].strip() or base_title
+            found_script = rows("SELECT * FROM scripts WHERE idea=:i ORDER BY id DESC LIMIT 1", i=video_row["idea"])
+            if found_script:
+                script_row = found_script[0]
+        for pm in rows("SELECT title,data FROM records WHERE channel=:c AND kind='PublishingMeta' ORDER BY id DESC LIMIT 20", c=cid):
+            if pm["title"].strip().lower() == base_title.lower() or base_title.lower() in pm["title"].strip().lower():
+                try:
+                    meta = json.loads(pm["data"] or "{}")
+                    break
+                except Exception:
+                    pass
+
+        is_toon = ch["skill"] == "toon"
+        raw_title = str(meta.get("title") or base_title).strip()
+        if "#" not in raw_title and len(raw_title) <= 82:
+            raw_title = f"{raw_title} {'#animation #shorts' if is_toon else '#roblox #shorts'}"
+        raw_title = raw_title[:100]
+
+        desc = str(meta.get("description") or "").strip()
+        if not desc:
+            hook_line = str((script_row or {}).get("hooks") or "").strip()
+            body_txt = str((script_row or {}).get("body") or "").strip()
+            lead = hook_line or (body_txt.split(".")[0].strip() + "." if body_txt else base_title)
+            tag_line = "#animation #3dcartoon #shorts #truestory" if is_toon else "#roblox #robloxanimation #robloxstory #shorts"
+            desc = f"{lead}\n\n{tag_line}"
+
+        derived_tags = list(meta.get("tags") or [])
+        if not derived_tags:
+            words = [w.lower() for w in re.findall(r"[A-Za-z0-9']+", base_title) if len(w) > 2]
+            cat_words = [c.strip().lower() for c in str((idea_row or {}).get("category") or "").split("/") if c.strip()]
+            derived_tags = [base_title.lower()] + cat_words + words[:6]
+
+        tz = automation._channel_tz(ch)
+        slot = automation.compute_publish_slot(ch, datetime.now(tz))
+        target = slot["target"]
+        upload_payload = {
+            "video": video_row["id"],
+            "title": raw_title,
+            "description": desc,
+            "tags": derived_tags,
+            "categoryId": str(meta.get("categoryId") or ("1" if is_toon else "20")),
+            "privacyStatus": "private",
+            "publishAt": target.isoformat(),
+            "selfDeclaredMadeForKids": bool(ch["kids"]),
+            "containsSyntheticMedia": bool(ch["synthetic"]),
+            "manual_override": True,
+        }
+        execute(
+            "INSERT INTO jobs(channel,kind,video,idea,payload) VALUES (:c,'Upload',:v,:i,:p)",
+            c=cid,
+            v=video_row["id"],
+            i=video_row.get("idea"),
+            p=json.dumps(upload_payload),
+        )
+        if video_row.get("idea"):
+            execute(
+                "UPDATE cycles SET state='Scheduled' WHERE channel=:c AND idea=:i AND state IN ('QC_Failed','Gen_Failed')",
+                c=cid,
+                i=video_row["idea"],
+            )
+        execute(
+            "UPDATE channels SET current_stage='Scheduled', human_status=:hs, next_task='Uploading manual override to YouTube', last_decision=:ld WHERE id=:c",
+            hs=f"Publish Anyway queued #{video_row['id']} — scheduling for {target.strftime('%Y-%m-%d %H:%M IST')}.",
+            ld=f"Publish Anyway (#{video_row['id']}) at {target.strftime('%H:%M IST')}",
+            c=cid,
+        )
+        log(cid, f"Publish Anyway: scheduled #{video_row['id']} for {target.strftime('%Y-%m-%d %H:%M IST')}")
     elif action == "pause":
         execute(
             "UPDATE settings SET value=:v WHERE key='paused'",
@@ -947,6 +1457,12 @@ def action(cid: int, request: Action):
             "UPDATE jobs SET state='Queued',error=NULL,progress=0 WHERE id=:i",
             i=d["job"],
         )
+        if result[0].get("idea"):
+            execute(
+                "UPDATE cycles SET state='Generating' WHERE channel=:c AND idea=:i AND state IN ('Gen_Failed','QC_Failed')",
+                c=cid,
+                i=result[0]["idea"],
+            )
     elif action == "cancel":
         execute(
             "UPDATE jobs SET state='Cancelled' WHERE id=:i AND channel=:c AND state IN ('Queued','Running')",
@@ -1050,7 +1566,11 @@ async def events(request: Request):
         previous = None
         while not await request.is_disconnected():
             signature = rows(
-                "SELECT (SELECT max(id) FROM activity) AS a,(SELECT sum(progress) FROM jobs) AS p,(SELECT group_concat(state) FROM jobs) AS s"
+                "SELECT (SELECT max(id) FROM activity) AS a,"
+                "(SELECT sum(progress) FROM jobs) AS p,"
+                "(SELECT group_concat(state) FROM jobs) AS s,"
+                "COALESCE((SELECT group_concat(current_stage || ':' || COALESCE(human_status,'')) FROM channels),'') AS c,"
+                "COALESCE((SELECT group_concat(state) FROM cycles),'') AS cy"
             )
             if signature != previous:
                 yield "data: refresh\n\n"

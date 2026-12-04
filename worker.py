@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from zoneinfo import ZoneInfo
 from googleapiclient.http import MediaFileUpload
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -17,6 +18,13 @@ import adapters
 import qc_reviewer
 
 _RESOURCE_CACHE = {"ts": 0.0, "gpu": None}
+_POST_JOB_HOOK = None
+
+
+def set_post_job_hook(hook) -> None:
+    """Register a non-blocking callback invoked right after a worker job completes."""
+    global _POST_JOB_HOOK
+    _POST_JOB_HOOK = hook
 
 
 def get_system_resources() -> dict:
@@ -196,21 +204,43 @@ def inspect_file(path, channel, title, idea=None, skill_id=None, parent_video_id
         raise HTTPException(422, "Select an MP4 file with a video stream.")
     with path.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    vid = execute(
-        """INSERT INTO videos(channel,idea,title,path,hash,duration,width,height,audio,size,parent_video_id)
-        VALUES (:c,:i,:t,:p,:h,:d,:w,:height,:a,:s,:pv)""",
-        c=channel,
-        i=idea,
-        t=title,
-        p=str(path),
-        h=digest,
-        d=float(info["format"]["duration"]),
-        w=stream["width"],
-        height=stream["height"],
-        a=any(s["codec_type"] == "audio" for s in info["streams"]),
-        s=path.stat().st_size,
-        pv=parent_video_id,
-    )
+    existing = rows("SELECT id FROM videos WHERE path=:p", p=str(path))
+    if existing:
+        vid = existing[0]["id"]
+        execute(
+            """UPDATE videos
+            SET channel=:c, idea=:i, title=:t, hash=:h, duration=:d, width=:w,
+                height=:height, audio=:a, size=:s, parent_video_id=COALESCE(:pv, parent_video_id),
+                qc_status='Pending', creative_status='Pending'
+            WHERE id=:vid""",
+            c=channel,
+            i=idea,
+            t=title,
+            h=digest,
+            d=float(info["format"]["duration"]),
+            w=stream["width"],
+            height=stream["height"],
+            a=any(s["codec_type"] == "audio" for s in info["streams"]),
+            s=path.stat().st_size,
+            pv=parent_video_id,
+            vid=vid,
+        )
+    else:
+        vid = execute(
+            """INSERT INTO videos(channel,idea,title,path,hash,duration,width,height,audio,size,parent_video_id)
+            VALUES (:c,:i,:t,:p,:h,:d,:w,:height,:a,:s,:pv)""",
+            c=channel,
+            i=idea,
+            t=title,
+            p=str(path),
+            h=digest,
+            d=float(info["format"]["duration"]),
+            w=stream["width"],
+            height=stream["height"],
+            a=any(s["codec_type"] == "audio" for s in info["streams"]),
+            s=path.stat().st_size,
+            pv=parent_video_id,
+        )
     vrow = rows("SELECT * FROM videos WHERE id=:i", i=vid)[0]
     qc = validate_video_qc(vrow, skill_id=skill_id)
     if qc["status"] == "TestOnly":
@@ -274,9 +304,17 @@ def generate(job, ch, data):
         res_info = get_system_resources()
         if res_info["disk_free_gb"] < 2.0:
             raise RuntimeError(f"Insufficient disk space ({res_info['disk_free_gb']} GB free; need >= 2 GB).")
-        lessons = "\n".join(
-            ln for ln in (ch.get("strategy_memory") or "").splitlines() if "[QC Lesson]" in ln
-        )
+        lesson_lines = [
+            ln.strip()
+            for ln in (ch.get("strategy_memory") or "").splitlines()
+            if any(tag in ln for tag in ("[QC Lesson]", "[Retention Lesson]", "[Self-Learning]"))
+        ]
+        # Keep the most recent concise channel-isolated lessons plus per-script director instructions
+        dedup_lessons = list(dict.fromkeys(lesson_lines))[-8:]
+        gen_instr = str(data.get("generation_instructions") or "").strip()
+        if gen_instr:
+            dedup_lessons.append(f"[Director Instructions] {gen_instr}")
+        lessons = "\n".join(dedup_lessons)[-2000:]
         request = {
             **data,
             "job_id": job["id"],
@@ -345,6 +383,7 @@ def generate(job, ch, data):
         )
         vrow = rows("SELECT * FROM videos WHERE id=:i", i=vid)[0]
         review = qc_reviewer.review_generated_video(vrow, ch, job, attempt=1)
+        best_vid, best_score, best_review = vid, int(review.get("score") or 0), review
         max_corr = max(0, int(ch.get("max_correction_attempts") or 2))
         attempt = 1
         while review["status"] in ("NeedsCorrection", "Failed") and review.get("correction_instructions") and attempt <= max_corr:
@@ -362,6 +401,7 @@ def generate(job, ch, data):
             )
             corrected_mp4 = qc_reviewer.apply_targeted_correction(vrow, ch, job, review, attempt)
             if not corrected_mp4:
+                log(ch["id"], f"Creative correction attempt {attempt} could not re-render video #{vid}")
                 break
             vid = inspect_file(
                 corrected_mp4,
@@ -374,16 +414,23 @@ def generate(job, ch, data):
             vrow = rows("SELECT * FROM videos WHERE id=:i", i=vid)[0]
             attempt += 1
             review = qc_reviewer.review_generated_video(vrow, ch, job, attempt=attempt)
+            cur_score = int(review.get("score") or 0)
+            if review["status"] == "Passed" or (best_review["status"] != "Passed" and cur_score >= best_score):
+                best_vid, best_score, best_review = vid, cur_score, review
 
-        if review["status"] != "Passed" and review["status"] != "Pending":
+        if best_review["status"] == "Passed":
+            vid, review = best_vid, best_review
+        elif review["status"] != "Passed" and review["status"] != "Pending":
+            hold_vid = best_vid if best_score > int(review.get("score") or 0) else vid
+            hold_review = best_review if hold_vid == best_vid else review
             if job.get("idea"):
                 execute("UPDATE ideas SET stage='QUALITY_CHECK' WHERE id=:i", i=job["idea"])
             execute(
                 "UPDATE channels SET human_status=:hs WHERE id=:c",
-                hs=f"{ch['name']} video held for manual review (Creative QC: {review['status']}, score {review.get('score')}).",
+                hs=f"{ch['name']} video held for manual review (Creative QC: {hold_review['status']}, score {hold_review.get('score')}).",
                 c=ch["id"],
             )
-            log(ch["id"], f"Creative quality check held video #{vid} ({review['status']})")
+            log(ch["id"], f"Creative quality check held video #{hold_vid} ({hold_review['status']}, {hold_review.get('score')}/100)")
             return
 
     if job.get("idea"):
@@ -489,14 +536,16 @@ def upload(job, ch, data):
             pass
     if (data["privacyStatus"] != "private" or d_has_publish(data)) and (is_mock_video or is_diag_meta):
         raise ValueError("Mock, diagnostic, or fallback output is never eligible for publishing.")
-    if not is_mock_video and (data["privacyStatus"] != "private" or d_has_publish(data)):
-        if video.get("creative_status") != "Passed":
-            raise ValueError(f"Creative quality review must pass before publishing (status={video.get('creative_status')}).")
-        min_score = int(ch.get("quality_min_score") or 80)
-        if video.get("creative_score") is not None and int(video["creative_score"]) < min_score:
-            raise ValueError(f"Creative quality score {video.get('creative_score')} below minimum {min_score}.")
-    elif video.get("creative_status") in ("Failed", "NeedsCorrection"):
-        raise ValueError("Creative quality review failed. Hold video for manual review.")
+    manual_override = bool(data.get("manual_override"))
+    if not manual_override:
+        if not is_mock_video and (data["privacyStatus"] != "private" or d_has_publish(data)):
+            if video.get("creative_status") != "Passed":
+                raise ValueError(f"Creative quality review must pass before publishing (status={video.get('creative_status')}).")
+            min_score = int(ch.get("quality_min_score") or 80)
+            if video.get("creative_score") is not None and int(video["creative_score"]) < min_score:
+                raise ValueError(f"Creative quality score {video.get('creative_score')} below minimum {min_score}.")
+        elif video.get("creative_status") in ("Failed", "NeedsCorrection"):
+            raise ValueError("Creative quality review failed. Hold video for manual review.")
     dup_job = rows(
         """SELECT j.id FROM jobs j JOIN videos v ON v.id=j.video
         WHERE j.channel=:c AND j.kind='Upload' AND j.id!=:jid
@@ -511,7 +560,7 @@ def upload(job, ch, data):
     yt = service(credentials(ch))
     verify(ch, yt, ch["identity"])
     qc = validate_video_qc(video, skill_id="mock" if is_mock_video else None)
-    if qc["status"] == "Failed":
+    if qc["status"] == "Failed" and not manual_override:
         raise ValueError("Quality validation failed: " + "; ".join(qc["issues"]))
     if qc["status"] == "TestOnly" and (data["privacyStatus"] != "private" or d_has_publish(data)):
         raise ValueError("Test-only clips cannot be published publicly or scheduled.")
@@ -568,6 +617,30 @@ def upload(job, ch, data):
             s="SCHEDULED" if data.get("publishAt") else "PUBLISHED",
             i=video["idea"],
         )
+        execute(
+            "UPDATE cycles SET state='Done' WHERE channel=:c AND idea=:i AND state IN ('Generating','Scheduled')",
+            c=ch["id"],
+            i=video["idea"],
+        )
+    else:
+        execute(
+            "UPDATE cycles SET state='Done' WHERE channel=:c AND day IN (SELECT day FROM cycles WHERE channel=:c AND state='Scheduled' ORDER BY day DESC LIMIT 1)",
+            c=ch["id"],
+        )
+    pub_phrase = "published live on YouTube"
+    if data.get("publishAt"):
+        try:
+            tz = ZoneInfo(ch.get("timezone") or "Asia/Kolkata")
+            dt = datetime.fromisoformat(str(data["publishAt"])).astimezone(tz)
+            pub_phrase = f"uploaded & scheduled for {dt.strftime('%Y-%m-%d %H:%M %Z')}"
+        except Exception:
+            pub_phrase = f"uploaded & scheduled ({data['publishAt']})"
+    execute(
+        "UPDATE channels SET current_stage='Done', human_status=:hs, next_task='Advance next cycle or monitor analytics', last_decision=:ld WHERE id=:c",
+        hs=f"Done — {pub_phrase} (YouTube ID: {response['id']}).",
+        ld=f"Uploaded video #{video['id']} ({response['id']})",
+        c=ch["id"],
+    )
 
 
 def d_has_publish(data):
@@ -619,6 +692,11 @@ def tick():
             i=job["id"],
         )
         log(ch["id"], job["kind"] + " completed")
+        if _POST_JOB_HOOK:
+            try:
+                _POST_JOB_HOOK(dict(job))
+            except Exception:
+                pass
     except Exception as exc:
         cur = rows("SELECT state FROM jobs WHERE id=:i", i=job["id"])
         if cur and cur[0]["state"] == "Cancelled":

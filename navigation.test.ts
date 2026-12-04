@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
 import { pageFromHash, pages } from "./navigation";
 
-test("all five main destinations round trip", () => {
-  expect(pages).toHaveLength(5);
+test("all six main destinations round trip", () => {
+  expect(pages).toHaveLength(6);
   for (const p of pages)
     expect(pageFromHash("#" + encodeURIComponent(p))).toBe(p);
 });

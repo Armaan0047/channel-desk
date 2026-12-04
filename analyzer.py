@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from statistics import median
 from zoneinfo import ZoneInfo
 from fastapi import HTTPException
@@ -13,12 +13,12 @@ IST = ZoneInfo("Asia/Kolkata")
 
 CHANNEL_RESEARCH_TOPICS = {
     "roblox": [
-        "Roblox animation story",
         "In This Town Roblox shorts",
         "Roblox weird town rules story",
-        "Roblox mystery horror shorts",
         "Roblox superpower shorts",
-        "Roblox relatable Gen Z animation",
+        "Roblox mystery horror animation shorts",
+        "Roblox relatable Gen Z shorts story",
+        "Roblox animated story unexpected ending",
     ],
     "toon": [
         "animated true story shorts",
@@ -27,6 +27,45 @@ CHANNEL_RESEARCH_TOPICS = {
         "faceless cartoon animation shorts",
     ],
 }
+
+
+def _parse_iso_duration_sec(raw: str) -> float | None:
+    if not raw:
+        return None
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", raw.strip())
+    if not m:
+        return None
+    return float(int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3] or 0))
+
+
+def _extract_pattern_signals(title: str, description: str, duration_sec: float | None) -> dict:
+    text_all = f"{title} {description}".lower()
+    if "in this town" in text_all or "rule" in text_all or "illegal" in text_all or "banned" in text_all or "crime" in text_all:
+        hook_archetype = "weird_town_rule"
+    elif "power" in text_all or "ability" in text_all or "chosen" in text_all or "curse" in text_all or "wish" in text_all:
+        hook_archetype = "superpower_twist"
+    elif "mystery" in text_all or "horror" in text_all or "secret" in text_all or "never" in text_all or "scary" in text_all:
+        hook_archetype = "mystery_suspense"
+    elif "pov" in text_all or "school" in text_all or "crush" in text_all or "friend" in text_all or "mom" in text_all:
+        hook_archetype = "relatable_pov"
+    else:
+        hook_archetype = "visual_story_hook"
+
+    cues = []
+    if re.search(r"\b(only|1|one|zero|never|every|always|\d+)\b", title.lower()):
+        cues.append("numeric_or_absolute_constraint")
+    if "?" in title or any(w in text_all for w in ("why", "secret", "truth", "wait", "until", "twist")):
+        cues.append("curiosity_gap")
+    if any(w in text_all for w in ("end", "twist", "realized", "happened", "escaped", "survived")):
+        cues.append("payoff_promise")
+    if duration_sec is not None:
+        if duration_sec <= 34:
+            cues.append("ultra_short_<=34s")
+        elif 35 <= duration_sec <= 50:
+            cues.append("sweet_spot_35_50s")
+        else:
+            cues.append("extended_>50s")
+    return {"hook_archetype": hook_archetype, "structural_cues": cues}
 
 
 def _parse_pub_dt(raw: str) -> datetime | None:
@@ -399,9 +438,20 @@ def run_autonomous_research(ch: dict, custom_query: str | None = None) -> dict:
     else:
         queries.extend(competitors)
         skill_key = "toon" if ch["skill"] == "toon" else "roblox"
-        # Use up to 2 search queries per autonomous run to protect Data API quota (100 units/search)
+        # Use up to 2 rotating search queries per autonomous run to protect Data API quota (100 units/search)
         limit_q = 2 if quota_today() < int(get_setting("quota_daily_limit", "8000") or 8000) * 0.7 else 0
-        queries.extend(CHANNEL_RESEARCH_TOPICS.get(skill_key, [ch["niche"]])[:limit_q])
+        pool = CHANNEL_RESEARCH_TOPICS.get(skill_key, [ch["niche"]])
+        if limit_q and pool:
+            seen_q = {
+                r["q"]
+                for r in rows(
+                    "SELECT DISTINCT json_extract(data,'$.query') AS q FROM records WHERE channel=:c AND kind='Research' AND created>datetime('now','-48 hours')",
+                    c=ch["id"],
+                )
+                if r.get("q")
+            }
+            fresh = [t for t in pool if t not in seen_q]
+            queries.extend((fresh + pool)[:limit_q])
 
     if not queries:
         raise HTTPException(422, "Add a search keyword, competitor @handle, or competitor list first.")
@@ -445,10 +495,19 @@ def run_autonomous_research(ch: dict, custom_query: str | None = None) -> dict:
             if quota_today() + 101 > int(get_setting("quota_daily_limit", "8000") or 8000):
                 sources_used.append({"query": q, "skipped": "Daily YouTube quota limit guard"})
                 continue
+            published_after = (now - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
             s_res = call(
                 ch,
                 "search.list",
-                yt.search().list(part="id", q=q, type="video", order="viewCount", maxResults=15),
+                yt.search().list(
+                    part="id",
+                    q=q,
+                    type="video",
+                    order="viewCount",
+                    videoDuration="short",
+                    publishedAfter=published_after,
+                    maxResults=15,
+                ),
             )
             ids = [v["id"]["videoId"] for v in s_res.get("items", []) if v.get("id", {}).get("videoId")]
 
@@ -466,20 +525,85 @@ def run_autonomous_research(ch: dict, custom_query: str | None = None) -> dict:
             dt = _parse_pub_dt(v["snippet"]["publishedAt"]) or now
             return max(0.05, (now - dt).total_seconds() / 86400)
 
+        # Fetch true channel peer baselines for top discovered creators (3 units per channel)
+        peer_pool_by_channel: dict[str, list[dict]] = {}
+        for p in items:
+            peer_pool_by_channel.setdefault(p["snippet"]["channelId"], []).append(p)
+        if not (handle or chan_id_match):
+            ranked_creators = sorted(
+                items,
+                key=lambda x: int(x.get("statistics", {}).get("viewCount", 0)) / (age_days(x) * 24),
+                reverse=True,
+            )
+            checked_creators: set[str] = set()
+            for top_v in ranked_creators:
+                creator_cid = top_v["snippet"]["channelId"]
+                if creator_cid in checked_creators or len(checked_creators) >= 3:
+                    continue
+                if quota_today() + 5 > int(get_setting("quota_daily_limit", "8000") or 8000):
+                    break
+                checked_creators.add(creator_cid)
+                try:
+                    ch_res = call(
+                        ch,
+                        "channels.list",
+                        yt.channels().list(part="contentDetails,statistics", id=creator_cid),
+                    )
+                    ch_items = ch_res.get("items") or []
+                    if not ch_items:
+                        continue
+                    uploads_pl = ch_items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+                    pl_peer = call(
+                        ch,
+                        "playlistItems.list",
+                        yt.playlistItems().list(part="contentDetails", playlistId=uploads_pl, maxResults=15),
+                    )
+                    peer_ids = [
+                        x["contentDetails"]["videoId"]
+                        for x in pl_peer.get("items", [])
+                        if x.get("contentDetails", {}).get("videoId")
+                    ]
+                    if peer_ids:
+                        peer_videos = call(
+                            ch,
+                            "videos.list",
+                            yt.videos().list(part="snippet,statistics,contentDetails", id=",".join(peer_ids[:15])),
+                        ).get("items", [])
+                        existing_ids = {x["id"] for x in peer_pool_by_channel.get(creator_cid, [])}
+                        for pv in peer_videos:
+                            if pv["id"] not in existing_ids:
+                                peer_pool_by_channel.setdefault(creator_cid, []).append(pv)
+                                existing_ids.add(pv["id"])
+                except Exception:
+                    continue
+
         for v in items:
             days = age_days(v)
+            creator_cid = v["snippet"]["channelId"]
+            pool = peer_pool_by_channel.get(creator_cid, items)
             peers = [
                 int(p["statistics"]["viewCount"])
-                for p in items
+                for p in pool
                 if p["id"] != v["id"]
-                and p["snippet"]["channelId"] == v["snippet"]["channelId"]
-                and days / 2 <= age_days(p) <= days * 2
+                and p["snippet"]["channelId"] == creator_cid
+                and max(0.5, days / 3.0) <= age_days(p) <= max(7.0, days * 3.0)
                 and "viewCount" in p.get("statistics", {})
             ]
+            if len(peers) < 3:
+                peers = [
+                    int(p["statistics"]["viewCount"])
+                    for p in pool
+                    if p["id"] != v["id"]
+                    and p["snippet"]["channelId"] == creator_cid
+                    and "viewCount" in p.get("statistics", {})
+                ]
             stats = v.get("statistics", {})
             vc = int(stats["viewCount"]) if "viewCount" in stats else 0
             likes = int(stats["likeCount"]) if "likeCount" in stats else 0
             comments = int(stats["commentCount"]) if "commentCount" in stats else 0
+            dur_sec = _parse_iso_duration_sec(v["contentDetails"].get("duration", ""))
+            desc = (v["snippet"].get("description") or "")[:240]
+            signals = _extract_pattern_signals(v["snippet"]["title"], desc, dur_sec)
             comparison = {}
             is_breakout = False
             if len(peers) >= 3 and median(peers) > 0 and "viewCount" in stats:
@@ -496,14 +620,21 @@ def run_autonomous_research(ch: dict, custom_query: str | None = None) -> dict:
             payload = {
                 "query": q,
                 "video_id": v["id"],
-                "channel_id": v["snippet"]["channelId"],
+                "channel_id": creator_cid,
+                "channel_url": f"https://www.youtube.com/channel/{creator_cid}",
                 "creator": v["snippet"]["channelTitle"],
                 "published": v["snippet"]["publishedAt"],
+                "age_days": round(days, 2),
                 "retrieved_at": now.isoformat(),
                 "duration": v["contentDetails"]["duration"],
+                "duration_sec": dur_sec,
+                "description_snippet": desc,
                 "views_per_hour": round(vc / (days * 24), 1),
+                "like_pct": round(likes / vc * 100, 2) if vc > 0 else None,
+                "comment_pct": round(comments / vc * 100, 2) if vc > 0 else None,
                 "engagement_pct": round((likes + comments) / vc * 100, 2) if vc > 0 else None,
                 "tags": (v["snippet"].get("tags") or [])[:8],
+                **signals,
                 **stats,
                 **comparison,
             }
@@ -520,8 +651,10 @@ def run_autonomous_research(ch: dict, custom_query: str | None = None) -> dict:
                     {
                         "title": v["snippet"]["title"],
                         "creator": v["snippet"]["channelTitle"],
+                        "source_url": "https://www.youtube.com/watch?v=" + v["id"],
                         "views": vc,
                         "multiple": comparison["multiple_of_peer_median"],
+                        "hook_archetype": signals["hook_archetype"],
                         "video_id": v["id"],
                     }
                 )

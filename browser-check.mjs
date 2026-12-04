@@ -12,7 +12,7 @@ try {
   const titles = await buttons.evaluateAll((nodes) =>
     nodes.map((n) => n.title),
   );
-  assert.equal(titles.length, 5);
+  assert.equal(titles.length, 6);
   for (const title of titles) {
     await page
       .getByRole("button", { name: title, exact: true })
@@ -39,7 +39,7 @@ try {
   await page.getByLabel("Toggle sidebar").click();
   assert.deepEqual(errors, []);
   console.log(
-    "5 simplified destinations, channel switch, theme and sidebar passed in Edge.",
+    "6 simplified destinations, channel switch, theme and sidebar passed in Edge.",
   );
 } finally {
   await browser.close();

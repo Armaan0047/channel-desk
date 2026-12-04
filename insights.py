@@ -227,17 +227,22 @@ def _generator_capabilities(skill_id: str) -> dict:
         return {
             "generator": "roblox-studio-skill",
             "format": "3D Roblox storytelling Shorts (1080x1920, 60fps, Kokoro narrator + Three.js 3D worlds + word-pop captions)",
-            "recommended_duration": "40-65s (or up to 130-150s max 165s)",
-            "notes": "Supports multiple 3D sets, modular characters, custom world rules.",
+            "recommended_duration": "35-50s (experimental growth target for >=75% APV)",
+            "notes": (
+                "Supports multiple 3D sets, modular characters, custom world rules. "
+                "CRITICAL RETENTION RULES: Show physical visual consequences in seconds 0-2, "
+                "eliminate >3s static exposition beats, advance plot/curiosity every 3s, and ALWAYS "
+                "deliver a concrete unexpected twist payoff in the final 4-6s instead of an unresolved 'Comment X or Y' cliffhanger."
+            ),
         }
     if skill_id == "toon":
         return {
             "generator": "toon-animation-skill",
             "format": "Faceless 3D cartoon true-story Shorts (1080x1920, 45-65s, 7-move paradox formula, seamless loop ending)",
-            "recommended_duration": "45-65s (130-170 words)",
+            "recommended_duration": "35-50s (or 45-60s when required by story)",
             "notes": "Opens on paradox line 0, 'But why?', shuts down easy answers, side reaction, escalation, clever reveal, and half-sentence loop dash.",
         }
-    return {"generator": skill_id, "recommended_duration": "35-60s"}
+    return {"generator": skill_id, "recommended_duration": "35-50s"}
 
 
 def build_channel_context(ch: dict) -> dict:
@@ -250,17 +255,38 @@ def build_channel_context(ch: dict) -> dict:
     plateau = analyzer.analyze_plateaus(cid)
     timing = analyzer.publish_time_recommendations(cid)
     research_rows = rows(
-        "SELECT id,title,data,source,created FROM records WHERE channel=:c AND kind='Research' ORDER BY id DESC LIMIT 12",
+        """SELECT id,title,data,source,created FROM records
+        WHERE channel=:c AND kind='Research'
+        ORDER BY COALESCE(json_extract(data,'$.breakout'),0) DESC,
+                 COALESCE(json_extract(data,'$.multiple_of_peer_median'),0) DESC,
+                 id DESC
+        LIMIT 15""",
         c=cid,
     )
     experiments = rows(
         "SELECT id,title,data,created FROM records WHERE channel=:c AND kind='Experiment' ORDER BY id DESC LIMIT 10",
         c=cid,
     )
-    past_ideas = rows(
-        "SELECT id,title,stage,category,created FROM ideas WHERE channel=:c ORDER BY id DESC LIMIT 15",
+    roadmap = rows(
+        "SELECT title,data,created FROM records WHERE channel=:c AND kind='ExperimentPlan' ORDER BY id DESC LIMIT 1",
         c=cid,
     )
+    past_ideas = rows(
+        "SELECT id,title,stage,category,created FROM ideas WHERE channel=:c ORDER BY id DESC LIMIT 20",
+        c=cid,
+    )
+    recent_qc = rows(
+        "SELECT attempt,status,score,engagement_score,issues_json,correction_instructions,created FROM creative_reviews WHERE channel=:c ORDER BY id DESC LIMIT 6",
+        c=cid,
+    )
+    avoid_titles = []
+    for p in plateau["videos"][:15]:
+        if p.get("title") and p["title"] not in avoid_titles:
+            avoid_titles.append(p["title"])
+    for i in past_ideas:
+        if i.get("title") and i["title"] not in avoid_titles:
+            avoid_titles.append(i["title"])
+
     return {
         "channel": {
             "name": ch["name"],
@@ -286,10 +312,12 @@ def build_channel_context(ch: dict) -> dict:
                     "age_hours": v["age_hours"],
                     "duration_sec": v["duration_sec"],
                     "avg_view_pct": v["avg_view_pct"],
+                    "shares": v.get("shares"),
+                    "comments": v.get("comments"),
                     "engagement_pct": v["engagement_pct"],
                     "status": v["diagnosis_status"],
                 }
-                for v in plateau["videos"][:12]
+                for v in plateau["videos"][:14]
             ],
         },
         "timing_evidence": timing,
@@ -300,16 +328,41 @@ def build_channel_context(ch: dict) -> dict:
                 "source_url": r["source"],
                 "stats": {
                     k: json.loads(r["data"]).get(k)
-                    for k in ("creator", "viewCount", "views_per_hour", "multiple_of_peer_median", "duration", "query")
+                    for k in (
+                        "creator",
+                        "viewCount",
+                        "views_per_hour",
+                        "multiple_of_peer_median",
+                        "breakout",
+                        "duration",
+                        "duration_sec",
+                        "like_pct",
+                        "comment_pct",
+                        "hook_archetype",
+                        "structural_cues",
+                        "description_snippet",
+                        "query",
+                    )
                 },
             }
             for r in research_rows
         ],
+        "recent_creative_qc_findings": [
+            {
+                "status": q["status"],
+                "creative_score": q["score"],
+                "engagement_score": q.get("engagement_score"),
+                "issues": json.loads(q["issues_json"] or "[]")[:3],
+            }
+            for q in recent_qc
+        ],
+        "active_experiment_roadmap": json.loads(roadmap[0]["data"]) if roadmap else None,
         "experiments_history": [
             {"record_id": e["id"], "hypothesis": e["title"], **json.loads(e["data"])}
             for e in experiments
         ],
         "recent_ideas_and_history": past_ideas,
+        "recent_titles_to_avoid_repeating": avoid_titles[:20],
     }
 
 
@@ -398,14 +451,28 @@ def recommend(ch, prompt):
 STRATEGIST_TASKS = {
     "full_strategy_cycle": (
         "Full Autonomous Strategy Cycle",
-        "Using the supplied real analytics, plateau diagnostics, and competitor research records (including source_url), "
-        "produce ONE complete JSON strategy cycle with these exact keys:\n"
+        "Using the supplied real analytics, plateau diagnostics, active_experiment_roadmap, recent_creative_qc_findings, "
+        "and competitor research records (including source_url), produce ONE complete JSON strategy cycle.\n"
+        "STRICT RULES:\n"
+        "- NEVER copy any competitor's story/script; extract structural patterns only and invent original premises.\n"
+        "- NEVER repeat or closely echo any premise in recent_titles_to_avoid_repeating (maintain clear theme/mechanic diversity).\n"
+        "- Select concepts backed by BOTH competitor evidence AND this channel's retention evidence — not arbitrary subjective preference.\n"
+        "- NEVER end scripts with an unresolved 'Comment X or Y' non-ending unless a concrete twist payoff happens first.\n\n"
+        "Return exact JSON keys:\n"
         "- diagnosis: {summary, observed_facts (list), metrics_snapshot}\n"
         "- plateau_explanations: list of {hypothesis, supporting_evidence, uncertainty}\n"
         "- competitor_findings: list of {creator, video_title, source_url, views, takeaway}\n"
-        "- concepts: list of EXACTLY 5 original video concepts, each {concept, category, opening_hook, recommended_duration, summary, why_it_fits_evidence}\n"
+        "- concepts: list of EXACTLY 5 DIVERSE original concepts across varied archetypes (e.g. relatable social dilemma, bizarre rule consequence, hidden superpower, eerie mystery, high-stakes twist), each with:\n"
+        "  {concept, category, archetype, opening_hook, visual_0_2s_consequence, payoff_twist, recommended_duration, summary, why_it_fits_evidence, "
+        "   evaluation: {immediate_curiosity, relatability, visual_storytelling, emotional_stakes, originality, shareability, unexpected_payoff, competitor_evidence, channel_evidence, generator_compatibility} (each integer 1-10), "
+        "   evidence_weighted_score (number 0-100)}\n"
         "- ranked_recommendations: list of 5 items {rank (1..5), concept, score_out_of_10, rationale}\n"
-        "- selected_concept: {concept, category, reasoning, opening_hook, script (full narration script matching recommended duration), scenes (scene-by-scene visual beats), generation_instructions (tailored to channel's generator), recommended_duration, publishing_metadata: {title, description (lead with clear niche keywords + story hook + comment CTA), tags (list of 8-12 combining broad niche terms and specific long-tail story queries), hashtags (list), categoryId ('20' Gaming for Roblox, '1' Film & Animation for Toon), suggested_upload_time_ist}, experiment: {hypothesis, measure, expected_views (integer), hours (one of 1,6,24,48,72,168)}}",
+        "- selected_concept: {concept, category, archetype, reasoning, opening_hook, script (full fast-paced narration script strictly fitting recommended_duration within 35-50s, no 4s static exposition pause, strong resolved twist ending), "
+        "  scenes (scene-by-scene visual beats starting with immediate 0-2s rule consequence and changing camera/action every 2.5-4s), "
+        "  generation_instructions (concrete visual, framing, pacing, and payoff instructions tailored to generator_capabilities and recent_creative_qc_findings), "
+        "  recommended_duration, "
+        "  publishing_metadata: {title, description (concise 1-2 line story hook + 1-2 clean hashtags, NO keyword stuffing), tags (list of 6-10 accurate niche/story tags), hashtags (list), categoryId ('20' Gaming for Roblox, '1' Film & Animation for Toon), suggested_upload_time_ist}, "
+        "  experiment: {experiment_slot (integer if active_experiment_roadmap exists), variable_tested, hypothesis, measure, target_apv_pct (75), target_duration_sec (integer 35-50), expected_views (integer), hours (48 or 24)}}",
     ),
     "analyze_channel": (
         "Daily Channel Diagnosis",
@@ -439,6 +506,63 @@ STRATEGIST_TASKS = {
 }
 
 
+CONCEPT_CRITERIA_WEIGHTS = {
+    "immediate_curiosity": 1.2,
+    "relatability": 1.0,
+    "visual_storytelling": 1.1,
+    "emotional_stakes": 1.0,
+    "originality": 1.1,
+    "shareability": 1.0,
+    "unexpected_payoff": 1.2,
+    "competitor_evidence": 1.3,
+    "channel_evidence": 1.3,
+    "generator_compatibility": 0.8,
+}
+
+
+def _title_overlap(a: str, b: str) -> float:
+    stop = {"in", "this", "town", "you", "can", "only", "the", "a", "an", "to", "of", "and", "is", "for", "roblox", "shorts"}
+    wa = {w for w in re.findall(r"[a-z0-9]+", (a or "").lower()) if w not in stop and len(w) > 2}
+    wb = {w for w in re.findall(r"[a-z0-9]+", (b or "").lower()) if w not in stop and len(w) > 2}
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / min(len(wa), len(wb))
+
+
+def evaluate_concept_candidates(concepts: list, avoid_titles: list[str]) -> list[dict]:
+    """Deterministically score candidate concepts on the 10 evidence/craft criteria plus diversity."""
+    scored = []
+    max_weight = sum(CONCEPT_CRITERIA_WEIGHTS.values()) * 10.0
+    for c in concepts or []:
+        if not isinstance(c, dict):
+            continue
+        ev = c.get("evaluation") or {}
+        weighted_sum = 0.0
+        for crit, w in CONCEPT_CRITERIA_WEIGHTS.items():
+            raw_val = ev.get(crit)
+            try:
+                val = max(0.0, min(10.0, float(raw_val))) if raw_val is not None else 5.0
+            except (TypeError, ValueError):
+                val = 5.0
+            weighted_sum += val * w
+        base_score = round((weighted_sum / max_weight) * 100.0, 1)
+        title_str = str(c.get("concept") or "")
+        max_dup = max((_title_overlap(title_str, pt) for pt in avoid_titles), default=0.0)
+        penalty = 25.0 if max_dup >= 0.5 else 0.0
+        final_score = round(max(0.0, base_score - penalty), 1)
+        scored.append(
+            {
+                "concept": title_str,
+                "archetype": c.get("archetype") or "",
+                "base_evidence_score": base_score,
+                "novelty_overlap": round(max_dup, 2),
+                "adjusted_score": final_score,
+            }
+        )
+    scored.sort(key=lambda x: x["adjusted_score"], reverse=True)
+    return scored
+
+
 def run_strategist_action(ch: dict, task: str, custom_note: str = "", provider_override: str | None = None) -> dict:
     if task == "research_competitors":
         res = analyzer.run_autonomous_research(ch)
@@ -453,6 +577,19 @@ def run_strategist_action(ch: dict, task: str, custom_note: str = "", provider_o
         parsed = json.loads(raw)
     except json.JSONDecodeError:
         parsed = {"raw_text": raw}
+
+    if task == "full_strategy_cycle" and isinstance(parsed, dict) and isinstance(parsed.get("concepts"), list):
+        past = [r["title"] for r in rows("SELECT title FROM publications WHERE channel=:c ORDER BY id DESC LIMIT 15", c=ch["id"])]
+        past += [r["title"] for r in rows("SELECT title FROM ideas WHERE channel=:c ORDER BY id DESC LIMIT 15", c=ch["id"])]
+        ranking = evaluate_concept_candidates(parsed["concepts"], past)
+        parsed["computed_concept_ranking"] = ranking
+        sel = parsed.get("selected_concept") or {}
+        sel_overlap = max((_title_overlap(str(sel.get("concept") or ""), pt) for pt in past), default=0.0)
+        parsed["diversity_audit"] = {
+            "selected_overlap": round(sel_overlap, 2),
+            "repeated_premise_detected": sel_overlap >= 0.5,
+            "top_ranked_candidate": ranking[0]["concept"] if ranking else "",
+        }
 
     if task == "growth_strategy" and isinstance(parsed, dict) and parsed.get("memory_update"):
         mem = (ch.get("strategy_memory") or "").strip()

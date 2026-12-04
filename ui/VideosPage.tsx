@@ -75,6 +75,16 @@ export function VideosPage({
   const activeQc = activeVideo ? parseJson<Row>(activeVideo.qc_report, {}) : {};
   const activeReviews = activeVideo ? reviewsForVideo(activeVideo.id) : [];
   const latestReview = activeReviews[0] || null;
+  const minScore = Number(ch.quality_min_score || 80);
+
+  function canPublishAnyway(v: Row): boolean {
+    if (!v || !ch.connected || !ch.public) return false;
+    if (v.qc_status === "TestOnly" || v.creative_status === "TestOnly") return false;
+    const up = uploadByVideo.get(v.id);
+    if (up && up.state !== "Cancelled") return false;
+    const lowScore = v.creative_score != null && Number(v.creative_score) < minScore;
+    return v.creative_status !== "Passed" || v.qc_status !== "Passed" || lowScore;
+  }
 
   const uploadHistory = jobs.filter((j) => j.kind === "Upload");
 
@@ -198,6 +208,16 @@ export function VideosPage({
               <button disabled={busy} onClick={() => onModal("upload")}>
                 <Upload size={13} /> Prepare upload
               </button>
+              {canPublishAnyway(activeVideo) && (
+                <button
+                  disabled={busy}
+                  className="primary"
+                  title="Override QC block and auto-schedule at the channel's decided publish time with full SEO title, description & tags"
+                  onClick={() => onPost("publish_anyway", { video: activeVideo.id })}
+                >
+                  <Upload size={13} /> Publish Anyway
+                </button>
+              )}
             </div>
           </section>
 
@@ -313,6 +333,7 @@ export function VideosPage({
                 <th>Creative QC</th>
                 <th>Duration / Size</th>
                 <th>Created</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
@@ -336,6 +357,18 @@ export function VideosPage({
                     {(Number(v.size || 0) / (1024 * 1024)).toFixed(1)} MB
                   </td>
                   <td>{v.created}</td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    {canPublishAnyway(v) ? (
+                      <button
+                        disabled={busy}
+                        onClick={() => onPost("publish_anyway", { video: v.id })}
+                      >
+                        Publish Anyway
+                      </button>
+                    ) : (
+                      <span className="muted-note">—</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

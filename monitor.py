@@ -128,11 +128,13 @@ def evaluate_predictions(cid):
     import json
 
     experiments = rows(
-        "SELECT id,data FROM records WHERE channel=:c AND kind='Experiment' AND json_extract(data,'$.expected_views') IS NOT NULL",
+        "SELECT id,data FROM records WHERE channel=:c AND kind='Experiment'",
         c=cid,
     )
     for record in experiments:
         data = json.loads(record["data"])
+        if data.get("expected_views") is None and data.get("target_apv_pct") is None:
+            continue
         vid_id = data.get("youtube_id")
         if not vid_id and data.get("idea_id"):
             linked = rows(
@@ -147,6 +149,25 @@ def evaluate_predictions(cid):
                 execute("UPDATE records SET data=:d WHERE id=:i", d=json.dumps(data), i=record["id"])
         if not vid_id:
             continue
+
+        pub_rows = rows(
+            "SELECT * FROM publications WHERE channel=:c AND youtube_id=:v LIMIT 1",
+            c=cid,
+            v=vid_id,
+        )
+        pub = pub_rows[0] if pub_rows else None
+        # Attach pre-publish creative & heuristic engagement scores when available
+        score_rows = rows(
+            """SELECT v.creative_score, v.engagement_score FROM videos v
+            JOIN jobs j ON j.video=v.id
+            WHERE j.channel=:c AND j.kind='Upload' AND j.remote=:v ORDER BY j.id DESC LIMIT 1""",
+            c=cid,
+            v=vid_id,
+        )
+        if score_rows:
+            data["creative_score"] = score_rows[0].get("creative_score")
+            data["predicted_engagement_score"] = score_rows[0].get("engagement_score")
+
         observations = rows(
             """SELECT s.views,s.age FROM snapshots s JOIN publications p ON p.id=s.video
             WHERE p.channel=:c AND p.youtube_id=:v AND s.hours=:h""",
@@ -154,29 +175,54 @@ def evaluate_predictions(cid):
             v=vid_id,
             h=data.get("hours", 24),
         )
-        if observations:
-            actual = observations[0]
-            expected = data["expected_views"]
-            err = actual["views"] - expected
-            status = data.get("status", "Pending")
-            if status in ("", "Pending"):
+        observed_views = observations[0]["views"] if observations else (pub.get("views") if pub else None)
+        obs_age = observations[0]["age"] if observations else None
+        if observed_views is None and not (pub and pub.get("avg_view_pct") is not None):
+            continue
+
+        expected = data.get("expected_views")
+        target_apv = data.get("target_apv_pct")
+        actual_apv = pub.get("avg_view_pct") if pub else None
+        if observed_views is not None and expected is not None:
+            data["observed_views"] = observed_views
+            data["prediction_error"] = observed_views - expected
+        if obs_age is not None:
+            data["observation_age_hours"] = round(obs_age, 2)
+        if pub:
+            if actual_apv is not None:
+                data["observed_apv_pct"] = actual_apv
+            if pub.get("engaged_views") is not None:
+                data["observed_engaged_views"] = pub.get("engaged_views")
+            if pub.get("shares") is not None:
+                data["observed_shares"] = pub.get("shares")
+            if pub.get("comments") is not None:
+                data["observed_comments"] = pub.get("comments")
+
+        status = data.get("status", "Pending")
+        if status in ("", "Pending"):
+            if target_apv is not None and actual_apv is not None:
+                views_ok = (observed_views >= expected * 0.9) if (expected and observed_views is not None) else True
+                if actual_apv >= target_apv and views_ok:
+                    status = "Worked"
+                elif actual_apv < target_apv - 12 or (expected and observed_views is not None and observed_views <= expected * 0.6):
+                    status = "Did Not Work"
+                else:
+                    status = "Inconclusive"
+            elif observations and expected is not None:
+                actual = observations[0]
                 if actual["views"] >= expected * 0.9:
                     status = "Worked"
                 elif actual["views"] <= expected * 0.6:
                     status = "Did Not Work"
                 else:
                     status = "Inconclusive"
-            data.update(
-                observed_views=actual["views"],
-                observation_age_hours=round(actual["age"], 2),
-                prediction_error=err,
-                status=status,
-            )
-            execute(
-                "UPDATE records SET data=:d WHERE id=:i",
-                d=json.dumps(data),
-                i=record["id"],
-            )
+            data["status"] = status
+
+        execute(
+            "UPDATE records SET data=:d WHERE id=:i",
+            d=json.dumps(data),
+            i=record["id"],
+        )
 
 
 def collect(ch, api=None):
@@ -270,10 +316,11 @@ def findings(cid):
 
 
 def evaluate_and_learn(cid):
-    """Evaluate published performance at >=24h and update DB strategy learning only with >=3 videos."""
+    """Evaluate published performance at >=24h and update channel-isolated learning only with >=3 mature uploads."""
     import json
     import analyzer
 
+    evaluate_predictions(cid)
     analysis = analyzer.analyze_plateaus(cid)
     mature = [v for v in analysis.get("videos", []) if (v.get("age_hours") or 0) >= 24]
     if len(mature) < 3:
@@ -289,28 +336,76 @@ def evaluate_and_learn(cid):
     if short_apv and long_apv:
         s_med, l_med = round(median(short_apv), 1), round(median(long_apv), 1)
         if s_med > l_med + 5:
-            observations.append(f"<=52s Shorts show higher median APV ({s_med}% vs {l_med}% on >52s).")
+            observations.append(
+                f"<=52s Shorts show higher median APV ({s_med}% vs {l_med}% on >52s)."
+            )
     if analysis.get("plateau_count", 0) >= 2:
         zero_comments = sum(1 for v in mature if (v.get("comments") or 0) == 0)
         if zero_comments >= len(mature) // 2:
-            observations.append(f"{zero_comments}/{len(mature)} mature uploads have 0 comments; prioritize end-hook comment prompts.")
+            observations.append(
+                f"{zero_comments}/{len(mature)} mature uploads have 0 comments; deliver a relatable ironic twist payoff to spark discussion rather than abrupt 'Comment X or Y' cliffhangers."
+            )
+
+    # Correlate heuristic engagement_score vs actual APV where at least 3 scored mature videos exist
+    scored_pairs = rows(
+        """SELECT v.engagement_score, p.avg_view_pct, p.views
+        FROM videos v
+        JOIN jobs j ON j.video=v.id
+        JOIN publications p ON p.channel=j.channel AND p.youtube_id=j.remote
+        WHERE v.channel=:c AND v.engagement_score IS NOT NULL AND p.avg_view_pct IS NOT NULL""",
+        c=cid,
+    )
+    heuristic_calibration = None
+    if len(scored_pairs) >= 3:
+        hi = [r["avg_view_pct"] for r in scored_pairs if r["engagement_score"] >= 75]
+        lo = [r["avg_view_pct"] for r in scored_pairs if r["engagement_score"] < 75]
+        if hi and lo:
+            hi_avg = round(sum(hi) / len(hi), 1)
+            lo_avg = round(sum(lo) / len(lo), 1)
+            predictive = hi_avg > lo_avg + 3
+            heuristic_calibration = {
+                "sample_size": len(scored_pairs),
+                "high_score_avg_apv": hi_avg,
+                "lower_score_avg_apv": lo_avg,
+                "predictive": predictive,
+            }
+            observations.append(
+                f"Engagement heuristic calibration (n={len(scored_pairs)}): score>=75 avg APV {hi_avg}% vs <75 avg {lo_avg}% ({'predictive' if predictive else 'weak signal'})."
+            )
 
     if not observations:
         return {"updated": False, "reason": "No statistically consistent pattern change detected yet."}
 
     ch = rows("SELECT strategy_memory FROM channels WHERE id=:c", c=cid)
     if ch:
-        mem = (ch[0]["strategy_memory"] or "").strip()
+        existing_lines = [
+            ln.strip()
+            for ln in (ch[0]["strategy_memory"] or "").splitlines()
+            if ln.strip() and not ln.strip().startswith("[Self-Learning]")
+        ]
         note = "[Self-Learning] " + " ".join(observations)
-        if note not in mem:
+        existing_lines.append(note)
+        updated_mem = "\n".join(existing_lines[-24:])[-3800:]
+        if updated_mem != (ch[0]["strategy_memory"] or "").strip():
             execute(
                 "UPDATE channels SET strategy_memory=:m WHERE id=:c",
-                m=(mem + "\n" + note).strip()[-4000:],
+                m=updated_mem,
                 c=cid,
             )
             execute(
                 "INSERT INTO records(channel,kind,title,data) VALUES (:c,'Learning','Performance-based strategy refinement',:d)",
                 c=cid,
-                d=json.dumps({"observations": observations, "mature_videos": len(mature)}),
+                d=json.dumps(
+                    {
+                        "observations": observations,
+                        "mature_videos": len(mature),
+                        "heuristic_calibration": heuristic_calibration,
+                    }
+                ),
             )
-    return {"updated": True, "observations": observations, "mature_videos": len(mature)}
+    return {
+        "updated": True,
+        "observations": observations,
+        "mature_videos": len(mature),
+        "heuristic_calibration": heuristic_calibration,
+    }
